@@ -9,11 +9,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import makeWASocket, {
-  DisconnectReason, fetchLatestBaileysVersion, Browsers, normalizeMessageContent, isJidGroup, toNumber, areJidsSameUser,
+  DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, Browsers, normalizeMessageContent, isJidGroup,
+  toNumber, areJidsSameUser,
 } from 'baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { config, paths } from '../config.js';
+import { logger as botLog } from '../log.js';
 import { useSafeAuthState } from './auth-store.js';
 import { getState, updateState, addLog } from '../store.js';
 import { nowWib } from '../time.js';
@@ -42,6 +44,26 @@ let attempt = 0;
 let messageHandler = async () => {};
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const VERSION_TIMEOUT_MS = 10_000;
+
+/**
+ * Versi WhatsApp Web untuk menyambung. WhatsApp menolak versi yang terlalu lama: 6 Desember 2026 bot gagal menyambung
+ * terus karena daftar versi di GitHub Baileys hilang dan versi bawaan Baileys sudah kedaluwarsa. Karena itu versi dibaca
+ * langsung dari web.whatsapp.com; cadangannya daftar di GitHub Baileys, lalu versi bawaan Baileys (undefined).
+ */
+async function waVersion() {
+  const sources = [
+    () => fetchLatestWaWebVersion({ signal: AbortSignal.timeout(VERSION_TIMEOUT_MS) }),
+    () => Promise.race([fetchLatestBaileysVersion(), sleep(VERSION_TIMEOUT_MS).then(() => null)]),
+  ];
+  for (const source of sources) {
+    const result = await source().catch(() => null);
+    if (result?.isLatest) return result.version;
+  }
+  botLog.warn('Versi WhatsApp Web terbaru tidak bisa dibaca, memakai versi bawaan Baileys');
+  return undefined;
+}
 const randomBetween = (min, max) => min + Math.random() * (max - min);
 
 export function onGroupMessage(handler) {
@@ -193,8 +215,9 @@ async function connect() {
   }
   currentAuth = auth;
   const { state, saveCreds } = auth;
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+  const version = await waVersion();
   if (gen !== generation) return;
+  botLog.info(`Menyambung ke WhatsApp (versi ${version?.join('.') ?? 'bawaan Baileys'})`);
 
   sock = makeWASocket({
     version,
@@ -236,7 +259,7 @@ async function connect() {
       } else {
         addLog('sambungan', 'Tersambung kembali');
       }
-      logger.info(`Tersambung sebagai ${phone}`);
+      botLog.info(`Tersambung sebagai ${phone}`);
     }
 
     if (connection === 'close') {
@@ -252,7 +275,7 @@ async function connect() {
         // Sesi dicabut WhatsApp: tandai agar tidak dipakai login lagi saat program menyala berikutnya
         stopWith('keluar', code === DisconnectReason.forbidden ? FORBIDDEN_TEXT : LOGGED_OUT_TEXT);
         updateState({ sessionRevoked: { at: new Date().toISOString(), code } });
-        logger.warn(`Dikeluarkan WhatsApp (kode ${code})`);
+        botLog.warn(`Dikeluarkan WhatsApp (kode ${code})`);
         addLog('nomor', code === DisconnectReason.forbidden ? 'Ditolak WhatsApp, kemungkinan diblokir' : 'Diputus WhatsApp, perlu ditautkan lagi');
         return;
       }
@@ -266,7 +289,7 @@ async function connect() {
       }
       // Sesi tertaut tapi sambungan putus (internet, server WhatsApp): sambung ulang perlahan dengan sesi yang sama
       wa.status = 'terputus';
-      logger.info(`Terputus sementara (kode ${code ?? '?'})`);
+      botLog.warn(`Terputus sementara (kode ${code ?? '?'})`);
       addLog('sambungan', 'Terputus sebentar, menyambung lagi sendiri');
       const delay = Math.min(5 * 60_000, 5_000 * 2 ** attempt++);
       reconnectTimer = setTimeout(() => {
